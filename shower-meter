@@ -1,0 +1,329 @@
+# =========================
+# Version: 1.1
+# Updated: 2026-03-06
+# =========================
+
+esphome:
+  name: shower-meter
+  friendly_name: Shower Meter
+
+esp32:
+  board: esp32dev
+  framework:
+    type: esp-idf
+
+logger:
+
+api:
+  encryption:
+    key: 
+
+ota:
+  platform: esphome
+  password: 
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  ap:
+    ssid: "Shower-Meter-Fallback"
+    password: "showermeter"
+
+captive_portal:
+
+# =========================
+# Calibration globals
+# Persist to flash so values survive reboots independently of HA
+# =========================
+globals:
+  - id: flow_cal
+    type: float
+    restore_value: true
+    initial_value: '0.00158'
+
+  - id: temp_offset_val
+    type: float
+    restore_value: true
+    initial_value: '0.0'
+
+  - id: shower_start_ms
+    type: uint32_t
+    restore_value: false
+    initial_value: '0'
+
+  - id: last_shower_duration
+    type: float
+    restore_value: false
+    initial_value: '0.0'
+
+# =========================
+# Editable calibration numbers — all appear as input boxes in HA
+# entity_category: config groups them in the Configuration section
+# =========================
+number:
+  # How to calibrate flow: run water into a measured container for 1 minute.
+  # Adjust this factor until Session Litres matches the measured volume.
+  - platform: template
+    name: "Flow Calibration Factor"
+    id: flow_cal_number
+    icon: mdi:tune
+    mode: BOX
+    min_value: 0.00010
+    max_value: 0.01000
+    step: 0.00001
+    initial_value: 0.00158
+    restore_value: true
+    entity_category: config
+    optimistic: true
+    set_action:
+      - globals.set:
+          id: flow_cal
+          value: !lambda 'return x;'
+
+  # How to calibrate temperature: compare against a known thermometer at the
+  # showerhead. Add or subtract degrees until readings match.
+  - platform: template
+    name: "Temperature Offset"
+    id: temp_offset_number
+    icon: mdi:thermometer-plus
+    unit_of_measurement: "°C"
+    mode: BOX
+    min_value: -10.0
+    max_value: 10.0
+    step: 0.1
+    initial_value: 0.0
+    restore_value: true
+    entity_category: config
+    optimistic: true
+    set_action:
+      - globals.set:
+          id: temp_offset_val
+          value: !lambda 'return x;'
+
+  # Typical UK mains cold water: ~8°C winter, ~14°C summer. Used for energy calc.
+  - platform: template
+    name: "Cold Inlet Temperature"
+    id: inlet_temp_number
+    icon: mdi:thermometer-water
+    unit_of_measurement: "°C"
+    mode: BOX
+    min_value: 0.0
+    max_value: 25.0
+    step: 0.5
+    initial_value: 11.0
+    restore_value: true
+    entity_category: config
+    optimistic: true
+
+  - platform: template
+    name: "Energy Cost"
+    id: energy_cost_number
+    icon: mdi:lightning-bolt
+    unit_of_measurement: "p/kWh"
+    mode: BOX
+    min_value: 0.0
+    max_value: 100.0
+    step: 0.1
+    initial_value: 24.5
+    restore_value: true
+    entity_category: config
+    optimistic: true
+
+  - platform: template
+    name: "Water Cost"
+    id: water_cost_number
+    icon: mdi:water
+    unit_of_measurement: "p/L"
+    mode: BOX
+    min_value: 0.000
+    max_value: 5.000
+    step: 0.001
+    initial_value: 0.350
+    restore_value: true
+    entity_category: config
+    optimistic: true
+
+# =========================
+# Sensors
+# =========================
+sensor:
+  # --- Temperature pipeline ---
+  # ADC and resistance stages are internal — they don't appear in HA
+  - platform: adc
+    pin: GPIO34
+    id: shower_temp_adc
+    attenuation: 12db
+    update_interval: 5s
+    internal: true
+
+  - platform: resistance
+    id: shower_temp_resistance
+    sensor: shower_temp_adc
+    configuration: DOWNSTREAM
+    resistor: 50kOhm
+    internal: true
+
+  - platform: ntc
+    name: "Shower Temperature"
+    id: shower_temp_ntc
+    sensor: shower_temp_resistance
+    calibration:
+      b_constant: 3950
+      reference_resistance: 50kOhm
+      reference_temperature: 25°C
+    unit_of_measurement: "°C"
+    accuracy_decimals: 1
+    filters:
+      - lambda: 'return x + id(temp_offset_val);'
+
+  # --- Flow rate ---
+  - platform: pulse_counter
+    pin:
+      number: GPIO27
+      mode:
+        input: true
+        pullup: true
+    id: shower_flow_rate
+    name: "Shower Flow Rate"
+    unit_of_measurement: "L/min"
+    accuracy_decimals: 2
+    update_interval: 5s
+    filters:
+      - lambda: 'return x * id(flow_cal);'
+
+  # --- Running totals ---
+  # Total Litres is a lifetime counter — persists across reboots
+  - platform: integration
+    name: "Shower Total Litres"
+    id: shower_total_litres
+    sensor: shower_flow_rate
+    unit_of_measurement: "L"
+    time_unit: min
+    accuracy_decimals: 2
+    restore: true
+
+  # Session Litres resets at the start of each shower
+  - platform: integration
+    name: "Session Litres"
+    id: session_litres_sensor
+    sensor: shower_flow_rate
+    unit_of_measurement: "L"
+    time_unit: min
+    accuracy_decimals: 2
+    restore: false
+
+  # --- Session stats ---
+  - platform: template
+    name: "Shower Duration"
+    id: shower_duration
+    unit_of_measurement: "min"
+    accuracy_decimals: 1
+    update_interval: 5s
+    lambda: |-
+      if (id(shower_active).state && id(shower_start_ms) > 0) {
+        return (millis() - id(shower_start_ms)) / 60000.0;
+      }
+      return id(last_shower_duration);
+
+  # Power calc: P(kW) = flow(L/min)/60 * 4.186 * delta_T
+  # Internal — only used to drive the session energy integration
+  - platform: template
+    name: "Shower Power"
+    id: shower_power
+    unit_of_measurement: "kW"
+    accuracy_decimals: 3
+    internal: true
+    update_interval: 5s
+    lambda: |-
+      float flow = id(shower_flow_rate).state;
+      float temp = id(shower_temp_ntc).state;
+      float inlet = id(inlet_temp_number).state;
+      if (flow < 0.3 || isnan(temp) || temp <= inlet) return 0.0;
+      return (flow / 60.0) * 4.186 * (temp - inlet);
+
+  - platform: integration
+    name: "Session Energy"
+    id: session_energy
+    sensor: shower_power
+    unit_of_measurement: "kWh"
+    time_unit: h
+    accuracy_decimals: 4
+    restore: false
+
+  - platform: template
+    name: "Session Energy Cost"
+    icon: mdi:lightning-bolt
+    unit_of_measurement: "p"
+    accuracy_decimals: 1
+    update_interval: 5s
+    lambda: |-
+      return id(session_energy).state * id(energy_cost_number).state;
+
+  - platform: template
+    name: "Session Water Cost"
+    icon: mdi:water
+    unit_of_measurement: "p"
+    accuracy_decimals: 1
+    update_interval: 5s
+    lambda: |-
+      return id(session_litres_sensor).state * id(water_cost_number).state;
+
+  # --- Diagnostics ---
+  - platform: uptime
+    name: "Uptime"
+    entity_category: diagnostic
+
+  - platform: wifi_signal
+    name: "WiFi Signal"
+    entity_category: diagnostic
+    update_interval: 60s
+
+# =========================
+# Binary sensors
+# =========================
+binary_sensor:
+  # Shower considered active when flow > 0.3 L/min for 3s.
+  # Stays active for 30s after flow stops (handles brief interruptions).
+  # on_press: resets session counters and records start time.
+  # on_release: saves final duration for the Shower Duration sensor.
+  - platform: template
+    name: "Shower Active"
+    id: shower_active
+    device_class: running
+    lambda: 'return id(shower_flow_rate).state > 0.3;'
+    filters:
+      - delayed_on: 3s
+      - delayed_off: 30s
+    on_press:
+      - globals.set:
+          id: shower_start_ms
+          value: !lambda 'return millis();'
+      - sensor.integration.reset: session_litres_sensor
+      - sensor.integration.reset: session_energy
+    on_release:
+      - globals.set:
+          id: last_shower_duration
+          value: !lambda 'return (millis() - id(shower_start_ms)) / 60000.0;'
+
+# =========================
+# Buttons
+# =========================
+button:
+  # Manual session reset — use if a session didn't auto-detect correctly
+  - platform: template
+    name: "Reset Session"
+    icon: mdi:restart
+    entity_category: diagnostic
+    on_press:
+      - sensor.integration.reset: session_litres_sensor
+      - sensor.integration.reset: session_energy
+      - globals.set:
+          id: shower_start_ms
+          value: !lambda 'return millis();'
+      - globals.set:
+          id: last_shower_duration
+          value: !lambda 'return 0.0;'
+
+  - platform: restart
+    name: "Restart"
+    entity_category: diagnostic
